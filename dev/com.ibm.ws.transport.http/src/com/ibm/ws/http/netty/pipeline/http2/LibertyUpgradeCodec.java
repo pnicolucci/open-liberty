@@ -9,9 +9,6 @@
  *******************************************************************************/
 package com.ibm.ws.http.netty.pipeline.http2;
 
-import com.ibm.ws.http.channel.internal.h2spool.H2SpoolResources;
-import com.ibm.ws.http.channel.internal.h2spool.H2SpoolChannelState;
-
 import java.util.Collection;
 import java.util.Collections;
 
@@ -76,62 +73,23 @@ public class LibertyUpgradeCodec implements UpgradeCodecFactory {
 
     private final HttpChannelConfig httpConfig;
     private final Channel channel;
-    private final H2SpoolResources.ConnectionScope ordinaryResources;
-    private boolean scopeCloseListenerRegistered;
 
     /**
      * Helper method for creating H2C Upgrade handler
      */
     public static CleartextHttp2ServerUpgradeHandler createCleartextUpgradeHandler(HttpChannelConfig httpConfig, Channel channel) {
-        return createCleartextUpgradeHandler(httpConfig, channel,
-                        channel.attr(H2SpoolChannelState.ORDINARY_SCOPE).getAndSet(null));
-    }
-
-    static CleartextHttp2ServerUpgradeHandler createCleartextUpgradeHandler(HttpChannelConfig httpConfig, Channel channel,
-                                                                                   H2SpoolResources.ConnectionScope ordinaryResources) {
         HttpServerCodec sourceCodec = HttpPipelineInitializer.newHttpServerCodec(httpConfig);
-        LibertyUpgradeCodec codec = new LibertyUpgradeCodec(httpConfig, channel, ordinaryResources);
-        H2Stack prior = codec.buildHttp2Stack(httpConfig, channel);
+        LibertyUpgradeCodec codec = new LibertyUpgradeCodec(httpConfig, channel);
+        HttpToHttp2ConnectionHandler prior = codec.buildHttp2ConnectionHandler(httpConfig, channel);
         int maxContentlength = (httpConfig.getMessageSizeLimit() >= Integer.MAX_VALUE || httpConfig.getMessageSizeLimit() < 0) ? Integer.MAX_VALUE : (int) httpConfig.getMessageSizeLimit();
         final HttpServerUpgradeHandler upgradeHandler = new Http11OnlyUpgradeHandler(sourceCodec, codec, maxContentlength);
-        return new CleartextHttp2ServerUpgradeHandler(sourceCodec, upgradeHandler, new PriorKnowledgeInstaller(prior));
-    }
-
-    /** Netty's final Cleartext handler installs its supplied handler inline. */
-    private static final class PriorKnowledgeInstaller extends ChannelInboundHandlerAdapter {
-        private final H2Stack stack;
-
-        PriorKnowledgeInstaller(H2Stack stack) {
-            this.stack = stack;
-        }
-
-        @Override
-        public void handlerAdded(ChannelHandlerContext ctx) {
-            ctx.pipeline().addBefore(ctx.name(), null, stack.gate);
-            ctx.pipeline().replace(this, null, stack.handler);
-        }
-    }
-
-    static final class H2Stack {
-        final HttpToHttp2ConnectionHandler handler;
-        final H2ReadGate gate;
-
-        H2Stack(HttpToHttp2ConnectionHandler handler, H2ReadGate gate) {
-            this.handler = handler;
-            this.gate = gate;
-        }
+        return new CleartextHttp2ServerUpgradeHandler(sourceCodec, upgradeHandler, prior);
     }
 
     public LibertyUpgradeCodec(HttpChannelConfig httpConfig, Channel channel) {
-        this(httpConfig, channel, null);
-    }
-
-    LibertyUpgradeCodec(HttpChannelConfig httpConfig, Channel channel, H2SpoolResources.ConnectionScope ordinaryResources) {
         super();
         this.httpConfig = httpConfig;
         this.channel = channel;
-        // Only this connection's scope closes with the channel; the aggregate owner spans channels.
-        this.ordinaryResources = ordinaryResources;
     }
 
     @Override
@@ -143,14 +101,12 @@ public class LibertyUpgradeCodec implements UpgradeCodecFactory {
             if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
                 Tr.debug(this, tc, "Valid h2c protocol, setting up http2 clear text " + protocol);
             }
-            H2Stack stack = buildHttp2Stack(httpConfig, channel);
-            HttpToHttp2ConnectionHandler handler = stack.handler;
+            HttpToHttp2ConnectionHandler handler = buildHttp2ConnectionHandler(httpConfig, channel);
             return new Http2ServerUpgradeCodec(handler) {
                 @Override
                 public void upgradeTo(ChannelHandlerContext ctx, FullHttpRequest request) {
                     // Call upgrade
                     super.upgradeTo(ctx, request);
-                    ctx.pipeline().addBefore(ctx.pipeline().context(handler).name(), null, stack.gate);
                     // Successful topology installation is the trusted h2c transition boundary.
                     ProtocolState.establish(ctx.channel(), ProtocolName.HTTP2,
                                             ProtocolSource.H2C_UPGRADE);
@@ -209,38 +165,14 @@ public class LibertyUpgradeCodec implements UpgradeCodecFactory {
         }
     }
 
-    HttpToHttp2ConnectionHandler buildHttp2ConnectionHandler(HttpChannelConfig httpConfig, Channel channel) {
-        return buildHttp2ConnectionHandler(httpConfig, channel, null);
-    }
-
-    H2Stack buildHttp2Stack(HttpChannelConfig httpConfig, Channel channel) {
-        H2ReadGate gate = new H2ReadGate();
-        return new H2Stack(buildHttp2ConnectionHandler(httpConfig, channel, gate), gate);
-    }
-
-    private HttpToHttp2ConnectionHandler buildHttp2ConnectionHandler(HttpChannelConfig httpConfig, Channel channel,
-                                                                     H2ReadGate ingressGate) {
+    public HttpToHttp2ConnectionHandler buildHttp2ConnectionHandler(HttpChannelConfig httpConfig, Channel channel) {
         DefaultHttp2Connection connection = new DefaultHttp2Connection(true);
-        // Netty's inherited FullHttpMessage path remains int-bounded. An injected
-        // resource owner enables the ordinary long-body spool in the listener.
         long maxContentLength = httpConfig.getMessageSizeLimit();
         Http2Settings initialSettings = new Http2Settings().maxConcurrentStreams(httpConfig.getH2MaxConcurrentStreams()).maxFrameSize(httpConfig.getH2MaxFrameSize());
         if (httpConfig.getH2SettingsInitialWindowSize() != Constants.SPEC_INITIAL_WINDOW_SIZE)
             initialSettings.initialWindowSize(httpConfig.getH2SettingsInitialWindowSize());
         LibertyInboundHttp2ToHttpAdapter listener = new LibertyInboundHttp2ToHttpAdapter(connection, maxContentLength,
-                        false, false, channel, httpConfig, ordinaryResources);
-        if (ingressGate != null) {
-            listener.requireIngressAdmission();
-        }
-        // h2c can build one handler for prior knowledge and another on Upgrade.
-        if (ordinaryResources != null && !scopeCloseListenerRegistered) {
-            scopeCloseListenerRegistered = true;
-            channel.closeFuture().addListener(future -> ordinaryResources.close().whenComplete((ignored, failure) -> {
-                if (failure != null) {
-                    FFDCFilter.processException(failure, LibertyUpgradeCodec.class.getName() + ".closeH2SpoolConnection", "1");
-                }
-            }));
-        }
+                        false, false, channel, httpConfig);
 
         // A stalled request must not use up the shared connection window. Netty
         // refills connection credit on receipt while each stream retains its own
@@ -251,7 +183,7 @@ public class LibertyUpgradeCodec implements UpgradeCodecFactory {
         // Create encoder with same configuration as builder would
         DefaultHttp2FrameWriter frameWriter = new DefaultHttp2FrameWriter(Http2HeadersEncoder.NEVER_SENSITIVE, true);
         DefaultHttp2ConnectionEncoder defaultEncoder = new DefaultHttp2ConnectionEncoder(
-            connection, 
+            connection,
             frameWriter
         );
         Http2ConnectionEncoder wrappedEncoder = new Http2ControlFrameLimitEncoder(defaultEncoder, Http2CodecUtil.DEFAULT_MAX_QUEUED_CONTROL_FRAMES);
@@ -272,9 +204,6 @@ public class LibertyUpgradeCodec implements UpgradeCodecFactory {
                     httpConfig.getLimitOnNumberOfHeaders()
                     )
                 );
-        if (ingressGate != null) {
-            frameReader = new H2IngressFrameReader(frameReader, listener, ingressGate);
-        }
         DefaultHttp2ConnectionDecoder defaultDecoder = new DefaultHttp2ConnectionDecoder(
             connection,
             wrappedEncoder,

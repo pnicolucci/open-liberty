@@ -28,7 +28,6 @@ import com.ibm.ws.http.channel.internal.AsyncReadDispatchState;
 import com.ibm.ws.http.channel.internal.HttpConfigConstants;
 import com.ibm.ws.http.channel.internal.HttpMessages;
 import com.ibm.ws.http.channel.internal.inbound.HttpInputStreamImpl;
-import com.ibm.ws.http.channel.internal.inbound.H2SealedBodyInput;
 import com.ibm.ws.http.dispatcher.internal.HttpDispatcher;
 import com.ibm.ws.http.dispatcher.internal.channel.HttpDispatcherLink;
 import com.ibm.ws.http.dispatcher.internal.channel.HttpRequestImpl;
@@ -39,10 +38,8 @@ import com.ibm.ws.http.netty.NettyHttpConstants;
 import com.ibm.ws.http.netty.NettyHttpConstants.ProtocolName;
 import com.ibm.ws.http.netty.ProtocolState;
 import com.ibm.ws.http.netty.message.BodyQueue;
-import com.ibm.ws.http.channel.internal.h2spool.H2CompletedSpoolRequest;
 import com.ibm.ws.http.netty.pipeline.http2.H2InboundContent;
 import com.ibm.ws.http.netty.pipeline.http2.H2InboundRequest;
-import com.ibm.ws.http.channel.internal.h2spool.H2SealedBody;
 import com.ibm.ws.http.netty.pipeline.CRLFValidationHandler;
 import com.ibm.ws.http.netty.pipeline.inbound.read.FlowState;
 import com.ibm.ws.http.netty.pipeline.inbound.read.ReadFlowHandler;
@@ -136,7 +133,6 @@ public class HttpDispatcherHandler extends SimpleChannelInboundHandler<HttpObjec
 
     private final Map<String, HttpInputStream> streamMap = new ConcurrentHashMap<>();
     private final Map<Integer, H2InboundStream> h2Streams = new HashMap<>();
-    private final Map<Integer, H2SealedBodyInput> h2SealedBodies = new ConcurrentHashMap<>();
 
     public HttpDispatcherHandler(NettyHttpChannelConfig config) {
         super(false);
@@ -251,10 +247,6 @@ public class HttpDispatcherHandler extends SimpleChannelInboundHandler<HttpObjec
                     Tr.debug(tc, "Failed decode request on closed channel: " + context.channel());
                 }
             }
-            return;
-        }
-        if (msg instanceof H2CompletedSpoolRequest) {
-            beginH2SpoolRequest(ctx, (H2CompletedSpoolRequest) msg);
             return;
         }
         if (msg instanceof H2InboundRequest) {
@@ -408,70 +400,13 @@ public class HttpDispatcherHandler extends SimpleChannelInboundHandler<HttpObjec
         vc.getStateMap().put(NettyHttpConstants.VC_HTTP2_STREAM_ID, Integer.toString(request.streamId()));
         AsyncReadDispatchState asyncReadState = AsyncReadDispatchState.forRequest(ctx.channel(), vc);
 
-        long contentLength = HttpUtil.getContentLength(request, -1);
+        long contentLength = HttpUtil.getContentLength(request, -1L);
         body.nettyConfigureStreaming(bodyQueue, ctx, request.headers().get(HttpHeaderNames.CONTENT_ENCODING),
                         contentLength, HttpUtil.isTransferEncodingChunked(request));
         h2Streams.put(request.streamId(), new H2InboundStream(bodyQueue, requestLink, appRequest, asyncReadState));
         int count = ctx.channel().attr(NettyHttpConstants.NUMBER_OF_HTTP_REQUESTS).get();
         ctx.channel().attr(NettyHttpConstants.NUMBER_OF_HTTP_REQUESTS).set(count + 1);
         HttpDispatcher.getExecutorService().execute(requestLink::ready);
-    }
-
-    private void beginH2SpoolRequest(ChannelHandlerContext ctx, H2CompletedSpoolRequest request) {
-        H2SealedBody transferred = null;
-        HttpInputStreamImpl body = null;
-        boolean configured = false;
-        boolean published = false;
-        try {
-            RequestMetadata metadata = RequestMetadata.capture(ctx.channel(), request);
-            HttpToHttp2ConnectionHandler handler = ctx.pipeline().get(HttpToHttp2ConnectionHandler.class);
-            // END_STREAM may already have removed the decoder's stream object.
-            if (!metadata.isHttp2() || metadata.streamId() != request.streamId() || handler == null
-                            || h2Streams.containsKey(request.streamId()) || h2SealedBodies.containsKey(request.streamId())) {
-                throw new InvalidRequestMetadataException("HTTP/2 completed body does not match the request owner");
-            }
-            if (QuiesceState.isQuiesceInProgress()
-                            || Boolean.TRUE.equals(ctx.channel().attr(NettyHttpConstants.QUIESCING).get())) {
-                DefaultFullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.SERVICE_UNAVAILABLE);
-                response.headers().setInt(HttpConversionUtil.ExtensionHeaderNames.STREAM_ID.text(), request.streamId());
-                HttpUtil.setContentLength(response, 0);
-                ctx.writeAndFlush(response);
-                return;
-            }
-
-            HttpDispatcherLink requestLink = new HttpDispatcherLink();
-            requestLink.initStreaming(ctx, request, config, false, metadata);
-            HttpRequestImpl appRequest = (HttpRequestImpl) requestLink.getRequest();
-            body = appRequest.getBody();
-            VirtualConnection vc = requestLink.getVirtualConnection();
-            vc.getStateMap().put(NettyHttpConstants.VC_HTTP_INPUT_STREAM, body);
-            vc.getStateMap().put(NettyHttpConstants.VC_HTTP2_STREAM_ID, Integer.toString(request.streamId()));
-            AsyncReadDispatchState.forRequest(ctx.channel(), vc);
-
-            transferred = request.takeBody();
-            final H2SealedBodyInput sealedInput = (H2SealedBodyInput) body;
-            sealedInput.nettyConfigureSealedBody(transferred, ctx, request.headers().get(HttpHeaderNames.CONTENT_ENCODING),
-                            () -> h2SealedBodies.remove(request.streamId(), sealedInput));
-            configured = true;
-            if (request.trailers() != null && !request.trailers().isEmpty()) {
-                appRequest.setTrailers(request.trailers());
-            }
-            h2SealedBodies.put(request.streamId(), sealedInput);
-            requestLink.setBodyComplete();
-            int count = ctx.channel().attr(NettyHttpConstants.NUMBER_OF_HTTP_REQUESTS).get();
-            ctx.channel().attr(NettyHttpConstants.NUMBER_OF_HTTP_REQUESTS).set(count + 1);
-            HttpDispatcher.getExecutorService().execute(requestLink::ready);
-            published = true;
-        } finally {
-            if (!published && transferred != null) {
-                if (configured) {
-                    ((H2SealedBodyInput) body).closeSealedBodyAsync();
-                } else {
-                    transferred.closeAsync();
-                }
-            }
-            request.closeAsync();
-        }
     }
 
     private void acceptH2Content(ChannelHandlerContext ctx, H2InboundContent content) throws Http2Exception {
@@ -1039,10 +974,6 @@ public class HttpDispatcherHandler extends SimpleChannelInboundHandler<HttpObjec
         for (Integer streamId : new java.util.ArrayList<>(h2Streams.keySet())) {
             failH2Stream(streamId, new EOFException("Channel closed before HTTP/2 request body completed."));
         }
-        // A completed body already transferred to an application reader remains
-        // readable after connection loss. The application closes its file at EOF
-        // or on partial-read close; the shared owner retains its quota meanwhile.
-        h2SealedBodies.clear();
 
         //If there was an upgrade promise, we need to fail it.
         CompletableFuture<Void> promise = context.channel().attr(NettyHttpConstants.UPGRADE_READY_PROMISE).getAndSet(null);

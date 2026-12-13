@@ -9,10 +9,6 @@
  *******************************************************************************/
 package com.ibm.ws.http.netty.pipeline.http2;
 
-import com.ibm.ws.http.channel.internal.h2spool.H2SpoolProvider;
-import com.ibm.ws.http.channel.internal.h2spool.H2SpoolResources;
-import com.ibm.ws.http.channel.internal.h2spool.H2SpoolChannelState;
-
 import com.ibm.websphere.ras.Tr;
 import com.ibm.websphere.ras.TraceComponent;
 import com.ibm.ws.http.dispatcher.internal.HttpDispatcher;
@@ -61,26 +57,9 @@ public class LibertyNettyALPNHandler extends ApplicationProtocolNegotiationHandl
             if (TraceComponent.isAnyTracingEnabled() && tc.isDebugEnabled()) {
                 Tr.debug(this, tc, "Configuring pipeline with HTTP 2 for incoming connection " + ctx.channel());
             }
-            H2SpoolProvider provider = Boolean.TRUE.equals(ctx.channel().attr(H2SpoolChannelState.ORDINARY_ENABLED).get())
-                            ? HttpDispatcher.currentH2SpoolProvider() : null;
-            H2SpoolResources.ConnectionScope ordinaryScope;
-            try {
-                ordinaryScope = provider == null ? null : provider.openConnection();
-            } catch (IllegalStateException closed) {
-                ordinaryScope = null;
-            }
-            // Release the connection scope if H2 handler setup fails.
-            try {
-                LibertyUpgradeCodec codec = new LibertyUpgradeCodec(httpConfig, ctx.channel(), ordinaryScope);
-                LibertyUpgradeCodec.H2Stack stack = codec.buildHttp2Stack(httpConfig, ctx.channel());
-                ctx.pipeline().addAfter(LibertyNettyALPNHandler.NAME, null, stack.gate);
-                ctx.pipeline().addAfter(ctx.pipeline().context(stack.gate).name(), null, stack.handler);
-            } catch (Exception | Error failure) {
-                if (ordinaryScope != null) {
-                    ordinaryScope.close();
-                }
-                throw failure;
-            }
+            LibertyUpgradeCodec codec = new LibertyUpgradeCodec(httpConfig, ctx.channel());
+            HttpToHttp2ConnectionHandler handler = codec.buildHttp2ConnectionHandler(httpConfig, ctx.channel());
+            ctx.pipeline().addAfter(LibertyNettyALPNHandler.NAME, null, handler);
 
             if (ctx.pipeline().get(TimeoutHandler.class) == null) {
                 TimeoutHandler h = new TimeoutHandler(httpConfig);

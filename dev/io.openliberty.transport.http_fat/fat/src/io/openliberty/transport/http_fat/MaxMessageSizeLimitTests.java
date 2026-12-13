@@ -19,8 +19,39 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.logging.Logger;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.apache.hc.core5.concurrent.FutureCallback;
+import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.HttpResponse;
+import org.apache.hc.core5.http.Message;
+import org.apache.hc.core5.http.impl.bootstrap.HttpAsyncRequester;
+import org.apache.hc.core5.http.message.BasicHttpRequest;
+import org.apache.hc.core5.http.nio.AsyncClientEndpoint;
+import org.apache.hc.core5.http.nio.AsyncEntityProducer;
+import org.apache.hc.core5.http.nio.DataStreamChannel;
+import org.apache.hc.core5.http.nio.entity.StringAsyncEntityConsumer;
+import org.apache.hc.core5.http.nio.support.BasicRequestProducer;
+import org.apache.hc.core5.http.nio.support.BasicResponseConsumer;
+import org.apache.hc.core5.http.protocol.HttpProcessor;
+import org.apache.hc.core5.http.protocol.HttpProcessorBuilder;
+import org.apache.hc.core5.http.protocol.RequestUserAgent;
+import org.apache.hc.core5.http2.HttpVersionPolicy;
+import org.apache.hc.core5.http2.impl.nio.bootstrap.H2RequesterBootstrap;
+import org.apache.hc.core5.http2.protocol.H2RequestConnControl;
+import org.apache.hc.core5.http2.protocol.H2RequestContent;
+import org.apache.hc.core5.http2.protocol.H2RequestTargetHost;
+import org.apache.hc.core5.io.CloseMode;
+import org.apache.hc.core5.util.Timeout;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -487,5 +518,154 @@ public class MaxMessageSizeLimitTests {
             idx += pattern.length();
         }
         return count;
+    }
+
+    @Test
+    @SkipForRepeat(SkipForRepeat.NO_MODIFICATION) // The unmodified repeat runs servlet-3.1, where HTTP/2 is off unless protocolVersion="http/2" is set
+    public void testHttp2PayloadLargerThan2GB() throws Exception {
+        ServerConfiguration configuration = server.getServerConfiguration();
+        HttpEndpoint httpEndpoint = configuration.getHttpEndpoints().getById("defaultHttpEndpoint");
+        httpEndpoint.getHttpOptions().setMessageSizeLimit(-1); // Unlimited
+
+        server.setMarkToEndOfLog();
+        server.setTraceMarkToEndOfDefaultTrace();
+        server.updateServerConfiguration(configuration);
+        server.waitForConfigUpdateInLogUsingMark(Collections.singleton(APP_NAME), false, "CWWKT0016I:.*FileUpload.*");
+
+        long twoAndHalfGB = 2_684_354_560L; // 2.5 GB (> Integer.MAX_VALUE bytes)
+        int chunkSize = 64 * 1024; // 64 KB
+
+        HttpHost target = new HttpHost("http", server.getHostname(), server.getHttpDefaultPort());
+        // The default HttpCore client processor adds "Expect: 100-continue" to requests with a body, and HttpCore then waits
+        // for a 100 response before sending any DATA. Use the default interceptors minus RequestExpectContinue so the body is sent immediately.
+        HttpProcessor httpProcessor = HttpProcessorBuilder.create()
+                .addAll(new H2RequestContent(), new H2RequestTargetHost(), new H2RequestConnControl(), new RequestUserAgent())
+                .build();
+        HttpAsyncRequester requester = H2RequesterBootstrap.bootstrap()
+                .setVersionPolicy(HttpVersionPolicy.FORCE_HTTP_2)
+                .setHttpProcessor(httpProcessor)
+                .create();
+        requester.start();
+
+        try {
+            Future<AsyncClientEndpoint> endpointFuture = requester.connect(target, Timeout.ofSeconds(30));
+            AsyncClientEndpoint endpoint = endpointFuture.get(30, TimeUnit.SECONDS);
+
+            BasicHttpRequest request = new BasicHttpRequest("POST", target, "/" + APP_NAME + "/ChunkSizeTestServlet?readBody=true");
+            request.setHeader("Content-Type", "application/octet-stream");
+
+            BasicRequestProducer requestProducer = new BasicRequestProducer(request, new StreamingZeroEntityProducer(twoAndHalfGB, chunkSize));
+            BasicResponseConsumer<String> responseConsumer = new BasicResponseConsumer<>(new StringAsyncEntityConsumer());
+
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicInteger statusCode = new AtomicInteger(-1);
+            final AtomicReference<Exception> failureRef = new AtomicReference<>();
+
+            endpoint.execute(requestProducer, responseConsumer, new FutureCallback<Message<HttpResponse, String>>() {
+                @Override
+                public void completed(Message<HttpResponse, String> result) {
+                    statusCode.set(result.getHead().getCode());
+                    latch.countDown();
+                }
+
+                @Override
+                public void failed(Exception ex) {
+                    failureRef.set(ex);
+                    latch.countDown();
+                }
+
+                @Override
+                public void cancelled() {
+                    latch.countDown();
+                }
+            });
+
+            boolean completed = latch.await(180, TimeUnit.SECONDS);
+            assertTrue("HTTP/2 upload timed out", completed);
+            if (failureRef.get() != null) {
+                throw failureRef.get();
+            }
+            assertEquals("Expected HTTP 200 for 2.5 GB HTTP/2 upload with unlimited messageSizeLimit", 200, statusCode.get());
+        } finally {
+            requester.close(CloseMode.GRACEFUL);
+        }
+    }
+
+    static class StreamingZeroEntityProducer implements AsyncEntityProducer {
+        private static final long PROGRESS_INTERVAL = 256L * 1024 * 1024;
+        private final long totalBytes;
+        private final int chunkSize;
+        private final byte[] zeroArray;
+        private long bytesSent = 0;
+
+        StreamingZeroEntityProducer(long totalBytes, int chunkSize) {
+            this.totalBytes = totalBytes;
+            this.chunkSize = chunkSize;
+            this.zeroArray = new byte[chunkSize];
+        }
+
+        @Override
+        public boolean isRepeatable() {
+            return false;
+        }
+
+        @Override
+        public void failed(Exception cause) {
+        }
+
+        @Override
+        public long getContentLength() {
+            return totalBytes;
+        }
+
+        @Override
+        public String getContentType() {
+            return ContentType.APPLICATION_OCTET_STREAM.toString();
+        }
+
+        @Override
+        public String getContentEncoding() {
+            return null;
+        }
+
+        @Override
+        public boolean isChunked() {
+            return false;
+        }
+
+        @Override
+        public java.util.Set<String> getTrailerNames() {
+            return Collections.emptySet();
+        }
+
+        @Override
+        public int available() {
+            return Integer.MAX_VALUE;
+        }
+
+        @Override
+        public void produce(DataStreamChannel channel) throws IOException {
+            // channel.write() only accepts what the HTTP/2 flow-control window allows, so count the bytes actually written.
+            while (bytesSent < totalBytes) {
+                long remaining = totalBytes - bytesSent;
+                int toWrite = (int) Math.min(chunkSize, remaining);
+                int written = channel.write(ByteBuffer.wrap(zeroArray, 0, toWrite));
+                if (written <= 0) {
+                    return; // window exhausted; produce() is called again when the peer opens the window
+                }
+                bytesSent += written;
+                if (bytesSent / PROGRESS_INTERVAL != (bytesSent - written) / PROGRESS_INTERVAL) {
+                    LOG.info("HTTP/2 client sent " + bytesSent + " of " + totalBytes + " bytes");
+                }
+                if (written < toWrite) {
+                    return;
+                }
+            }
+            channel.endStream();
+        }
+
+        @Override
+        public void releaseResources() {
+        }
     }
 }
